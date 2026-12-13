@@ -1,0 +1,143 @@
+name: Build xehn Android APK
+
+on:
+  push:
+    branches: [xehn-android]
+    paths: [".github/workflows/build-xehn-android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: xehn-android-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GOTOOLCHAIN: go1.26.10
+      JAVA_TOOL_OPTIONS: "-Dfile.encoding=UTF-8"
+      GOFLAGS: "-mod=mod"
+    steps:
+      - name: Checkout xehn-android
+        uses: actions/checkout@v4
+        with:
+          ref: xehn-android
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Go 1.26.10
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.10"
+          cache-dependency-path: engine/go.sum
+
+      - name: Prepare Android SDK / NDK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME"
+          ls "$ANDROID_HOME/ndk" || true
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Install gomobile / gobind
+        shell: bash
+        run: |
+          set -euxo pipefail
+          go version
+          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20260908204917-8b95e45f8d3e
+          go install golang.org/x/mobile/cmd/gobind@v0.0.0-20260908204917-8b95e45f8d3e
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          ls -l "$(go env GOPATH)/bin"
+
+      - name: Build Go engine AAR (arm64)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          mkdir -p app/libs
+          cd engine
+          gomobile bind -javapkg=com.xiaohe -target=android/arm64 -androidapi=24 \
+            -ldflags="-w -s" -tags=cmfa,with_gvisor \
+            -o ../app/libs/engine.aar .
+          cd ..
+          ls -lh app/libs/engine.aar
+          unzip -l app/libs/engine.aar | grep -E "libgojni|classes.jar" || true
+          python3 - <<'PY'
+          import zipfile, sys
+          z = zipfile.ZipFile("app/libs/engine.aar")
+          sos = [(i.filename, i.file_size) for i in z.infolist() if i.filename.endswith("libgojni.so")]
+          print("libgojni entries:", sos)
+          if not sos:
+              sys.exit("libgojni.so missing in engine.aar")
+          biggest = max(s for _, s in sos)
+          print(f"libgojni.so biggest: {biggest/1024/1024:.1f} MB")
+          if biggest > 120*1024*1024:
+              sys.exit("libgojni.so too large, ldflags strip likely missing")
+          PY
+
+      - name: Point Gradle at official distribution and repos (CI only)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sed -i 's#distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-8.9-bin.zip#' gradle/wrapper/gradle-wrapper.properties
+          sed -i '/maven.aliyun.com/d' settings.gradle.kts
+          cat gradle/wrapper/gradle-wrapper.properties
+          cat settings.gradle.kts
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          chmod +x gradlew
+          ./gradlew --console=plain :app:assembleDebug
+          ls -lh app/build/outputs/apk/debug/
+          sha256sum app/build/outputs/apk/debug/*.apk | tee apk.sha256
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          echo "APK=$APK"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$APK" | head -5
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | head -10
+          unzip -l "$APK" | grep -E "lib/arm64-v8a/libgojni.so|classes.*dex" | head -10
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xehn-0.2.114-apk
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            apk.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Publish APK to fork Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          TAG="xehn-android-0.2.114"
+          NOTES="Built by GitHub Actions from hezhanleiok/xehn branch xehn-android (0.2.114, versionCode 117, arm64-v8a, debug signing). SHA256: $(cut -d' ' -f1 apk.sha256)"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" apk.sha256 --clobber
+          else
+            gh release create "$TAG" "$APK" apk.sha256 --target "$GITHUB_SHA" --title "xehn Android 0.2.114" --notes "$NOTES"
+          fi
+          gh release view "$TAG" --json url,assets --jq '{url, assets: [.assets[] | {name, size, url}]}'
